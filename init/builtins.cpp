@@ -1204,10 +1204,31 @@ static Result<void> do_mark_post_data(const BuiltinArguments& args) {
 }
 
 static Result<void> GenerateLinkerConfiguration() {
-#ifdef HYBRIS_BUILD
-    const char* linkerconfig_binary = "/usr/libexec/droid-hybris/system/bin/linkerconfig";
-#else
     const char* linkerconfig_binary = "/apex/com.android.runtime/bin/linkerconfig";
+#ifdef HYBRIS_BUILD
+    // hybris: the SailfishOS host's own droid-hal-init runs a hybris-side
+    // stub linkerconfig instead of the real AOSP one (TRD-041) -- but this
+    // exact same HYBRIS_BUILD binary is also used, unmodified, by the
+    // harbour-containers Android-in-LXC guest (generate_hybris_init_bind()
+    // in lxc_android.py binds it in at /sbin/droid-hal-init). The guest
+    // never bind-mounts /usr/libexec/droid-hybris (rightly so -- it's
+    // SailfishOS host tooling, not part of a real Android system), so a
+    // compile-time #ifdef can't distinguish the two contexts; this must be
+    // a runtime check instead. Confirmed live: without this fallback,
+    // perform_apex_config fails with "failed to execute linkerconfig: No
+    // such file or directory" in the guest (both at the --bootstrap call
+    // in on early-init and the full call in on post-fs-data), which left
+    // /linkerconfig/ld.config.txt empty and made odsign fail to link
+    // libstatspull.so (APEX-provided libraries never became resolvable at
+    // all). The real /apex/com.android.runtime/bin/linkerconfig is a
+    // genuine, runnable ELF binary inside the guest once the runtime APEX
+    // activates (confirmed live: interpreter is /system/bin/linker64,
+    // already provided by the bootstrap-linker overlay fix; its NEEDED
+    // libraries are in /system/lib64 and the runtime APEX's own lib64).
+    const char* hybris_stub_binary = "/usr/libexec/droid-hybris/system/bin/linkerconfig";
+    if (access(hybris_stub_binary, X_OK) == 0) {
+        linkerconfig_binary = hybris_stub_binary;
+    }
 #endif
     const char* linkerconfig_target = "/linkerconfig";
     const char* arguments[] = {linkerconfig_binary, "--target", linkerconfig_target};

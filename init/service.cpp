@@ -303,7 +303,39 @@ void Service::Reap(const siginfo_t& siginfo) {
     if ((siginfo.si_code != CLD_EXITED || siginfo.si_status != 0) && on_failure_reboot_target_) {
         LOG(ERROR) << "Service " << name_
                    << " has 'reboot_on_failure' option and failed, shutting down system.";
+#ifndef HYBRIS_BUILD
         trigger_shutdown(*on_failure_reboot_target_);
+#else
+        // hybris: reboot_on_failure triggers trigger_shutdown() -> a real
+        // Android shutdown/unmount sequence. Confirmed live (TRD-041) that
+        // this is exactly what caused this project's original "shutdown
+        // retry-storm" freeze class: droid-hal-init tries to unmount its
+        // own bind-mounted /sbin/droid-hal-init (the running executable,
+        // backed by the real host partition) as part of that sequence,
+        // gets EBUSY, and retries in a tight loop forever, wedging the
+        // device -- confirmed live a second time via the harbour-containers
+        // Android-in-LXC guest: the com.android.tethering APEX's
+        // bpfloader.rc has reboot_on_failure, and this kernel (4.9) lacks
+        // the BPF JIT support netbpfload needs, so it reliably fails on
+        // every boot that reaches it.
+        //
+        // reboot_on_failure directives on statically-reachable rc files
+        // can be (and are) stripped before parsing -- see
+        // droid-hal-startup.sh's patch_rc_no_reboot() on the host side,
+        // and harbour-containers' generate_reboot_on_failure_strip() for
+        // the guest -- but APEX-provided rc files (like bpfloader.rc)
+        // only become reachable at runtime, after apexd activates that
+        // APEX, well after any of those static pre-boot patching passes
+        // already ran; there is no reliable hook point to strip the
+        // directive from them before ParseRcScriptsFromAllApexes() reads
+        // them. Disabling the trigger itself here, rather than chasing
+        // every rc file (static or APEX-provided, known or not-yet-
+        // discovered) that might carry the directive, protects against
+        // this entire class of freeze regardless of which service or
+        // rc-file source it comes from -- both for the guest and for the
+        // host's own hybris bootstrap, which has the exact same
+        // known-files-only blind spot in its own strip list.
+#endif
     }
 
     if (flags_ & SVC_EXEC) UnSetExec();

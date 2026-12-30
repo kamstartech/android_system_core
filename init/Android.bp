@@ -309,6 +309,7 @@ cc_binary {
 cc_binary {
     name: "init_second_stage.recovery",
     defaults: ["init_second_stage_defaults"],
+    symlinks: ["ueventd"],
     static_libs: ["libinit"],
     recovery: true,
     cflags: ["-DRECOVERY"],

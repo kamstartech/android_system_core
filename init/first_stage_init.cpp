@@ -592,30 +592,18 @@ int FirstStageMain(int argc, char** argv) {
     dup2(fd, STDERR_FILENO);
     close(fd);
 
-    // HybridOS: Trampoline primary boot — DISABLED pending early-boot device
-    // node fix.  The trampoline needs /dev/graphics/fb0 and /dev/input/* which
-    // don't exist until ueventd runs (after selinux_setup + second_stage).
-    // TODO: Add ueventd cold-boot trigger or manual mknod to trampoline before
-    //       re-enabling this hook.
-    // Enable:  touch /mnt/vendor/persist/trampoline_primary
-    // Disable: rm    /mnt/vendor/persist/trampoline_primary
-#if 0
-    {
-        const char* flag  = "/mnt/vendor/persist/trampoline_primary";
-        const char* tramp = "/system/bin/trampoline";
-        if (access(flag, F_OK) == 0 && access(tramp, X_OK) == 0) {
-            LOG(INFO) << "HybridOS: trampoline_primary flag found — exec trampoline as PID 1";
-            const char* tramp_args[] = {tramp, "--primary", nullptr};
-            execv(tramp, const_cast<char**>(tramp_args));
-            PLOG(ERROR) << "HybridOS: execv(trampoline) failed, falling through to normal init";
-        }
-    }
-#endif
+    // HybridOS: the actual cold-boot ROM selector lives in trampoline.c's
+    // "INIT WRAPPER" mode instead (trampoline installed as /system/bin/init,
+    // intercepting second_stage — see run_init_second_stage() in
+    // system/extras/multirom/trampoline/trampoline.c). That path already
+    // works; this first_stage_init-level hijack was a separate, earlier
+    // attempt at the same thing and was never actually usable (framebuffer/
+    // input device nodes don't exist yet this early, before ueventd runs).
 
 #ifdef HYBRIS_BUILD
     const char* path = "/sbin/droid-hal-init";
 #else
-    const char* path = "/system/bin/init";
+    const char* path = "/system/bin/android_init";
 #endif
     const char* args[] = {path, "selinux_setup", nullptr};
     execv(path, const_cast<char**>(args));

@@ -165,6 +165,9 @@ void StopSendingMessages() {
 }
 
 bool CanReadProperty(const std::string& source_context, const std::string& name) {
+#ifdef HYBRIS_BUILD
+    return true;
+#endif
     const char* target_context = nullptr;
     property_info_area->GetPropertyInfo(name.c_str(), &target_context, nullptr);
 
@@ -237,9 +240,11 @@ class AsyncRestorecon {
             paths_.pop();
 
             lock.unlock();
+#ifndef HYBRIS_BUILD
             if (selinux_android_restorecon(path.c_str(), SELINUX_ANDROID_RESTORECON_RECURSE) != 0) {
                 LOG(ERROR) << "Asynchronous restorecon of '" << path << "' failed'";
             }
+#endif
             android::base::SetProperty(kRestoreconProperty, path);
             lock.lock();
         }
@@ -514,6 +519,9 @@ static uint32_t SendControlMessage(const std::string& msg, const std::string& na
 
 bool CheckControlPropertyPerms(const std::string& name, const std::string& value,
                                const std::string& source_context, const ucred& cr) {
+#ifdef HYBRIS_BUILD
+    return true;
+#endif
     // We check the legacy method first but these properties are dontaudit, so we only log an audit
     // if the newer method fails as well.  We only do this with the legacy ctl. properties.
     if (name == "ctl.start" || name == "ctl.stop" || name == "ctl.restart") {
@@ -548,6 +556,10 @@ uint32_t CheckPermissions(const std::string& name, const std::string& value,
         *error = "Illegal property name";
         return PROP_ERROR_INVALID_NAME;
     }
+
+#ifdef HYBRIS_BUILD
+    return PROP_SUCCESS;
+#endif
 
     if (StartsWith(name, "ctl.")) {
         if (!CheckControlPropertyPerms(name, value, source_context, cr)) {
@@ -1411,7 +1423,9 @@ void CreateSerializedPropertyInfo() {
     if (!WriteStringToFile(serialized_contexts, PROP_TREE_FILE, 0444, 0, 0, false)) {
         PLOG(ERROR) << "Unable to write serialized property infos to file";
     }
+#ifndef HYBRIS_BUILD
     selinux_android_restorecon(PROP_TREE_FILE, 0);
+#endif
 
 #ifdef WRITE_APPCOMPAT_OVERRIDE_SYSTEM_PROPERTIES
     mkdir(APPCOMPAT_OVERRIDE_PROP_FOLDERNAME, S_IRWXU | S_IXGRP | S_IXOTH);
@@ -1419,7 +1433,9 @@ void CreateSerializedPropertyInfo() {
                            false)) {
         PLOG(ERROR) << "Unable to write appcompat override property infos to file";
     }
+#ifndef HYBRIS_BUILD
     selinux_android_restorecon(APPCOMPAT_OVERRIDE_PROP_TREE_FILE, 0);
+#endif
 #endif
 }
 
@@ -1491,20 +1507,25 @@ static void ProcessBootconfig() {
 }
 
 void PropertyInit() {
+#ifndef HYBRIS_BUILD
     selinux_callback cb;
     cb.func_audit = PropertyAuditCallback;
     selinux_set_callback(SELINUX_CB_AUDIT, cb);
+#endif
 
     mkdir("/dev/__properties__", S_IRWXU | S_IXGRP | S_IXOTH);
     CreateSerializedPropertyInfo();
     if (__system_property_area_init()) {
+        LOG(ERROR) << "Failed to initialize property area";
 #ifndef HYBRIS_BUILD
         LOG(FATAL) << "Failed to initialize property area";
 #endif
     }
+#ifndef HYBRIS_BUILD
     if (!property_info_area.LoadDefaultPath()) {
         LOG(FATAL) << "Failed to load serialized property info file";
     }
+#endif
 
     // If arguments are passed both on the command line and in DT,
     // properties set in DT always have priority over the command-line ones.

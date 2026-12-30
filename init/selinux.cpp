@@ -539,6 +539,9 @@ int SelinuxGetVendorAndroidVersion() {
 }
 #else
 int SelinuxGetVendorAndroidVersion() {
+#ifdef HYBRIS_BUILD
+    return __ANDROID_API_FUTURE__;
+#endif
     if (IsMicrodroid()) {
         // As of now Microdroid doesn't have any vendor code.
         return __ANDROID_API_FUTURE__;
@@ -710,10 +713,11 @@ void LoadSelinuxPolicyAndroid() {
 #endif // !SYSTEMD_SELINUX
 
 int SetupSelinux(char** argv) {
-#ifndef SYSTEMD_SELINUX
     SetStdioToDevNull(argv);
     InitKernelLogging(argv);
+    LOG(INFO) << "HybridOS: SetupSelinux (v2.2-fixed)";
 
+#if !defined(SYSTEMD_SELINUX) && !defined(HYBRIS_BUILD)
     if (REBOOT_BOOTLOADER_ON_PANIC) {
         InstallRebootSignalHandlers();
     }
@@ -749,14 +753,47 @@ int SetupSelinux(char** argv) {
     }
 
     setenv(kEnvSelinuxStartedAt, std::to_string(start_time.time_since_epoch().count()).c_str(), 1);
-#endif // !SYSTEMD_SELINUX
+#endif // !SYSTEMD_SELINUX && !HYBRIS_BUILD
 
 #ifdef HYBRIS_BUILD
+    // droid-hal-init runs under SFOS systemd which has no SELinux policy for
+    // Android services (e.g. display.qservice, hwservicemanager). The normal
+    // SelinuxSetEnforcement() path is excluded by !HYBRIS_BUILD above, so
+    // the kernel stays enforcing from the previous Android session, causing
+    // permissive=0 denials that prevent lipstick from reaching hwservicemanager.
+    // Force permissive here before handing off to second_stage.
+    if (security_setenforce(0) != 0) {
+        PLOG(WARNING) << "HybridOS: security_setenforce(0) failed — kernel may stay enforcing";
+    } else {
+        LOG(INFO) << "HybridOS: SELinux set to permissive for hybris adaptation";
+    }
+
+    // The kernel enforce state is now permissive, but servicemanager /
+    // hwservicemanager perform their HAL-registration access check in userspace
+    // using external/selinux/libselinux's security_getenforce(). That function
+    // is patched in this tree to spoof "enforcing" unless the marker file
+    // /dev/.hybris_selinux_real exists (see external/selinux/libselinux/src/getenforce.c).
+    // Without the marker, vendor HALs are denied registration even though the
+    // kernel is permissive. Both SailfishOS's droid-hal-startup.sh and our
+    // LXC container's mount-android-system hook currently create this marker as
+    // a separate external step; creating it here removes that duplication and
+    // benefits both consumers automatically. Never fatal: boot must continue
+    // even if the marker cannot be created.
+    int marker_fd = open("/dev/.hybris_selinux_real",
+                         O_WRONLY | O_CREAT | O_CLOEXEC, 0000);
+    if (marker_fd < 0) {
+        PLOG(WARNING) << "HybridOS: failed to create /dev/.hybris_selinux_real marker";
+    } else {
+        close(marker_fd);
+        LOG(INFO) << "HybridOS: created /dev/.hybris_selinux_real SELinux real-enforce marker";
+    }
+
     const char* path = "/sbin/droid-hal-init";
 #else
     const char* path = "/system/bin/init";
 #endif
     const char* args[] = {path, "second_stage", nullptr};
+    LOG(INFO) << "HybridOS: Transitioning to second_stage";
     execv(path, const_cast<char**>(args));
 
     // execv() only returns if an error happened, in which case we

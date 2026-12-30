@@ -77,7 +77,6 @@ using android::base::WriteStringToFile;
 namespace android {
 namespace init {
 
-#ifndef HYBRIS_BUILD
 static Result<std::string> ComputeContextFromExecutable(const std::string& service_path) {
     std::string computed_context;
 
@@ -118,7 +117,6 @@ static Result<std::string> ComputeContextFromExecutable(const std::string& servi
     }
     return computed_context;
 }
-#endif // !HYBRIS_BUILD
 
 static bool ExpandArgsAndExecv(const std::vector<std::string>& args, bool sigstop) {
     std::vector<std::string> expanded_args;
@@ -253,13 +251,11 @@ void Service::SetProcessAttributesAndCaps(InterprocessFifo setsid_finished) {
         LOG(FATAL) << "cannot set attribute for " << name_ << ": " << result.error();
     }
 
-#ifndef HYBRIS_BUILD
     if (!seclabel_.empty()) {
         if (setexeccon(seclabel_.c_str()) < 0) {
             PLOG(FATAL) << "cannot setexeccon('" << seclabel_ << "') for " << name_;
         }
     }
-#endif
 
     if (capabilities_) {
         if (!SetCapsForExec(*capabilities_)) {
@@ -692,7 +688,6 @@ Result<void> Service::Start() {
     }
 
     std::string scon;
-#ifndef HYBRIS_BUILD
     if (!seclabel_.empty()) {
         scon = seclabel_;
     } else {
@@ -702,7 +697,6 @@ Result<void> Service::Start() {
         }
         scon = *result;
     }
-#endif
 
     if (!mount_namespace_.has_value()) {
         // remember from which mount namespace the service should start

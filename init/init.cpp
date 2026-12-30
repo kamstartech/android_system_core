@@ -42,6 +42,15 @@
 #include <thread>
 #include <vector>
 
+#ifdef HYBRIS_BUILD
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <sys/sysmacros.h>
+#include <fs_mgr.h>
+#include <private/android_filesystem_config.h>
+#endif
+
 #include <android-base/chrono_utils.h>
 #include <android-base/file.h>
 #include <android-base/logging.h>
@@ -110,6 +119,11 @@ using android::base::Timer;
 using android::base::Trim;
 using android::base::unique_fd;
 using android::fs_mgr::AvbHandle;
+#ifdef HYBRIS_BUILD
+using android::fs_mgr::Fstab;
+using android::fs_mgr::FstabEntry;
+using android::fs_mgr::ReadFstabFromFile;
+#endif
 using android::snapshot::SnapshotManager;
 
 namespace android {
@@ -844,8 +858,39 @@ static void MountExtraFilesystems() {
     if ((x) != 0) PLOG(FATAL) << #x " failed.";
 
     // /apex is used to mount APEXes
+#ifndef HYBRIS_BUILD
     CHECKCALL(mount("tmpfs", "/apex", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV,
                     "mode=0755,uid=0,gid=0"));
+#else
+    // In the LXC Android guest, /apex is already real, populated content by
+    // this point: lxc-start's own lxc.mount.entry lines bind-mount each real
+    // APEX module from the host (/android/apex/<name>) into the container's
+    // rootfs BEFORE pivoting in, using a config generated fresh every boot
+    // (lxc-android-config-generate-binds.service, ordered Before=
+    // lxc@android.service so it's never stale by the time lxc-start reads
+    // it). Mounting a fresh empty tmpfs directly over /apex here -- as stock
+    // Android always does at this exact point in its own second-stage init
+    // -- wipes all of that out silently, no error, since the mount syscall
+    // itself succeeds fine over an already-mounted point. Confirmed live
+    // (2026-08-18) on Droidian: lxc-start's own DEBUG log shows
+    // "/android/apex/com.android.runtime" bind-mounted successfully onto
+    // the container's rootfs staging path pre-pivot, on two independent
+    // container starts in the same boot -- yet /apex is completely empty
+    // (just "." and "..") every time anything checks inside the running
+    // container afterward, and this exact log line ("HybridOS: Calling
+    // MountExtraFilesystems()") fires 8 times in the same boot's kmsg
+    // capture. Losing /apex means losing /apex/com.android.runtime/bin/
+    // linker64 -- the interpreter every dynamically-linked binary other
+    // than droid-hal-init itself needs (droid-hal-init was deliberately
+    // built against the separate, self-contained bootstrap interpreter,
+    // /system/bin/bootstrap/linker64, specifically so it survives this) --
+    // so every other exec in the guest (toybox, /bin/sh, linkerconfig
+    // itself) fails with a misleading plain ENOENT on the ORIGINAL binary
+    // path, even via absolute path, since the kernel can't find the
+    // referenced interpreter either. Skip the tmpfs mount entirely here;
+    // there is nothing to give /apex that lxc-start hasn't already provided
+    // with real content.
+#endif
 
     if (NeedsTwoMountNamespaces()) {
         // /bootstrap-apex is used to mount "bootstrap" APEXes.
@@ -858,6 +903,114 @@ static void MountExtraFilesystems() {
                     "mode=0755,uid=0,gid=0"));
 #undef CHECKCALL
 }
+
+#ifdef HYBRIS_BUILD
+// SailfishOS's droid-hal-early-init.sh and our LXC container's
+// mount-android-system hook both mount the real Android userdata partition on
+// /data before launching droid-hal-init. Folding that logic into init itself
+// removes duplicated shell code and makes the binary self-sufficient if an
+// external hook is missing or has already mounted /data differently (e.g. the
+// LXC rootfs uses a /data -> /android/data symlink). This is gated to
+// HYBRIS_BUILD because stock Android mounts /data through its own fstab path.
+//
+// This is intentionally conservative: if /data is already a mount point, or is
+// a symlink (assumed to point at an externally-mounted target), we do nothing.
+// If the /dev node reported by /proc/mounts does not exist we recreate it from
+// sysfs major:minor, matching the fallback already used in the LXC shell hook.
+static bool IsMountPointFor(const Fstab& mounts, const std::string& mp) {
+    return std::find_if(mounts.begin(), mounts.end(),
+                        [&mp](const FstabEntry& e) { return e.mount_point == mp; }) !=
+           mounts.end();
+}
+
+static bool EnsureRealDataBlockDevice(const std::string& path) {
+    if (access(path.c_str(), F_OK) == 0) {
+        return true;
+    }
+
+    std::string name = android::base::Basename(path);
+    std::string sysfs = "/sys/class/block/" + name + "/dev";
+    std::string dev_id;
+    if (!android::base::ReadFileToString(sysfs, &dev_id)) {
+        PLOG(WARNING) << "HYBRIS: cannot read " << sysfs << " for /data block device";
+        return false;
+    }
+    dev_id = android::base::Trim(dev_id);
+
+    unsigned major = 0, minor = 0;
+    if (std::sscanf(dev_id.c_str(), "%u:%u", &major, &minor) != 2) {
+        LOG(WARNING) << "HYBRIS: malformed " << sysfs << " value: " << dev_id;
+        return false;
+    }
+
+    std::string parent = android::base::Dirname(path);
+    if (!parent.empty() && !mkdir_recursive(parent, 0755)) {
+        PLOG(WARNING) << "HYBRIS: cannot create parent directory for " << path;
+        return false;
+    }
+
+    if (mknod(path.c_str(), S_IFBLK | 0600, makedev(major, minor)) != 0 && errno != EEXIST) {
+        PLOG(WARNING) << "HYBRIS: cannot mknod " << path;
+        return false;
+    }
+    return access(path.c_str(), F_OK) == 0;
+}
+
+static void MountRealDataIfNeeded() {
+    Fstab proc_mounts;
+    if (!ReadFstabFromFile("/proc/mounts", &proc_mounts)) {
+        PLOG(WARNING) << "HYBRIS: cannot read /proc/mounts, leaving /data alone";
+        return;
+    }
+
+    if (IsMountPointFor(proc_mounts, "/data")) {
+        LOG(INFO) << "HYBRIS: /data is already a mount point, skipping real-data mount";
+        return;
+    }
+
+    struct stat sb;
+    if (lstat("/data", &sb) == 0 && S_ISLNK(sb.st_mode)) {
+        LOG(INFO) << "HYBRIS: /data is a symlink, assuming external hook mounted target, skipping";
+        return;
+    }
+
+    auto root = std::find_if(proc_mounts.begin(), proc_mounts.end(),
+                             [](const FstabEntry& e) {
+                                 return e.mount_point == "/" && e.fs_type == "ext4";
+                             });
+    if (root == proc_mounts.end()) {
+        LOG(WARNING) << "HYBRIS: no ext4 root mount in /proc/mounts, cannot determine userdata device";
+        return;
+    }
+
+    const std::string& data_dev = root->blk_device;
+    LOG(INFO) << "HYBRIS: /data not mounted; mounting real userdata " << data_dev << " on /data";
+
+    if (!mkdir_recursive("/data", 0771)) {
+        PLOG(WARNING) << "HYBRIS: failed to create /data";
+        return;
+    }
+
+    if (!EnsureRealDataBlockDevice(data_dev)) {
+        LOG(WARNING) << "HYBRIS: block device " << data_dev << " unavailable, cannot mount /data";
+        return;
+    }
+
+    if (mount(data_dev.c_str(), "/data", "ext4", MS_NOATIME, "rw") != 0) {
+        PLOG(WARNING) << "HYBRIS: failed to mount " << data_dev << " on /data";
+        return;
+    }
+
+    if (chown("/data", AID_SYSTEM, AID_SYSTEM) != 0) {
+        PLOG(WARNING) << "HYBRIS: failed to chown /data to system:system";
+    }
+    if (chmod("/data", 0771) != 0) {
+        PLOG(WARNING) << "HYBRIS: failed to chmod /data to 0771";
+    }
+
+    LOG(INFO) << "HYBRIS: mounted real userdata partition on /data";
+}
+#endif  // HYBRIS_BUILD
 
 static void RecordStageBoottimes(const boot_clock::time_point& second_stage_start_time) {
     int64_t first_stage_start_time_ns = -1;
@@ -1085,6 +1238,17 @@ int SecondStageMain(int argc, char** argv) {
     if (!SetupMountNamespaces()) {
         PLOG(FATAL) << "SetupMountNamespaces failed";
     }
+#endif
+
+#ifdef HYBRIS_BUILD
+    // Ensure /data is backed by the real userdata partition before any
+    // post-fs-data rc commands run. SailfishOS's droid-hal-early-init.sh and
+    // our LXC mount-android-system hook already do this externally, but folding
+    // it into droid-hal-init removes duplicated shell logic and makes the binary
+    // self-sufficient when those hooks are absent. The helper itself is a no-op
+    // when /data is already a mount point or a symlink to an externally-mounted
+    // target, so normal SailfishOS and LXC boots are unaffected.
+    MountRealDataIfNeeded();
 #endif
 
 #ifndef HYBRIS_BUILD

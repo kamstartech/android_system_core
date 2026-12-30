@@ -1232,6 +1232,29 @@ static Result<void> GenerateLinkerConfiguration() {
     const char* linkerconfig_target = "/linkerconfig";
     const char* arguments[] = {linkerconfig_binary, "--target", linkerconfig_target};
 
+#ifdef HYBRIS_BUILD
+    // hybris: logwrap_fork_execvp uses PTY infrastructure (posix_openpt,
+    // grantpt, unlockpt, setsid) which can fail in a restricted LXC container
+    // where the above access-check confirmed we're NOT on the Sailfish host.
+    // Instead of debugging the PTY path, just use a bare fork/exec/wait.
+    //
+    // The host side (stub present) keeps the original logwrap path.
+    if (access(hybris_stub_binary, X_OK) != 0) {
+        pid_t child = fork();
+        if (child == 0) {
+            execv(linkerconfig_binary, const_cast<char* const*>(arguments));
+            _exit(127);
+        }
+        int status;
+        if (waitpid(child, &status, 0) < 0) {
+            return ErrnoError() << "failed to execute linkerconfig (waitpid)";
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            return ErrnoError() << "failed to execute linkerconfig (exit "
+                                << WEXITSTATUS(status) << ")";
+        }
+    } else
+#endif
     if (logwrap_fork_execvp(arraysize(arguments), arguments, nullptr, false, LOG_KLOG, false,
                             nullptr) != 0) {
         return ErrnoError() << "failed to execute linkerconfig";

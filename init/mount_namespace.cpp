@@ -17,6 +17,7 @@
 #include "mount_namespace.h"
 
 #include <sys/mount.h>
+#include <sys/statvfs.h>
 
 #include <string>
 #include <vector>
@@ -136,6 +137,27 @@ bool SetupMountNamespaces() {
     // default namespace.
     // /mnt/androidwritable is similar to /mnt/installer but serves for
     // MOUNT_EXTERNAL_ANDROID_WRITABLE apps.
+
+    // HYBRIS_BUILD consumers may run with a rootfs where /mnt is just a
+    // directory on a read-only filesystem (e.g. the LXC guest uses a read-only
+    // bind of the Android "system" partition as its rootfs). The mkdir_recursive
+    // calls below need a writable /mnt, and a failure here makes
+    // SetupMountNamespaces() return false, leaving bootstrap/default namespace
+    // IDs unset and breaking every later GetCurrentMountNamespace() call
+    // (confirmed live: "Failed to find current mount namespace" →
+    // perform_apex_config / linkerconfig failure → surfaceflinger abort).
+    // Mirror the stock first-stage /mnt tmpfs mount that #ifndef HYBRIS_BUILD
+    // performs in first_stage_init.cpp, but only when /mnt is not already
+    // writable. SailfishOS's writable rootfs passes this check and is unaffected.
+    struct statvfs mnt_sb;
+    if (statvfs("/mnt", &mnt_sb) == 0 && (mnt_sb.f_flag & ST_RDONLY)) {
+        LOG(INFO) << "HYBRIS: /mnt is read-only, mounting tmpfs for staging area";
+        if (mount("tmpfs", "/mnt", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV,
+                  "mode=0755,uid=0,gid=1000") != 0) {
+            PLOG(WARNING) << "HYBRIS: failed to mount tmpfs on /mnt, continuing anyway";
+        }
+    }
+
     if (!mkdir_recursive("/mnt/user", 0755)) return false;
     if (!mkdir_recursive("/mnt/installer", 0755)) return false;
     if (!mkdir_recursive("/mnt/androidwritable", 0755)) return false;

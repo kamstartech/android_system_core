@@ -4,6 +4,19 @@ import /odm/etc/ueventd.rc
 firmware_directories /etc/firmware/ /odm/firmware/ /vendor/firmware/ /firmware/image/
 uevent_socket_rcvbuf_size 16M
 
+# Label /sys on all processor cores at start; the folders inside each of these are shared out
+parallel_restorecon enabled
+parallel_restorecon_dir /sys
+parallel_restorecon_dir /sys/devices
+parallel_restorecon_dir /sys/devices/platform
+parallel_restorecon_dir /sys/devices/platform/soc
+parallel_restorecon_dir /sys/devices/virtual
+parallel_restorecon_dir /sys/devices/virtual/block
+parallel_restorecon_dir /sys/firmware
+parallel_restorecon_dir /sys/firmware/devicetree
+parallel_restorecon_dir /sys/firmware/devicetree/base
+parallel_restorecon_dir /sys/firmware/devicetree/base/soc
+
 subsystem graphics
     devname uevent_devpath
     dirname /dev/graphics

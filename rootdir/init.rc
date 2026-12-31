@@ -13,6 +13,9 @@ import /system/etc/init/hw/init.${ro.zygote}.rc
 
 # Cgroups are mounted right before early-init using list from /etc/cgroups.json
 on early-init
+    # init.kaos.rc changes this to "ios" when iOS was chosen in the start menu
+    setprop kaos.start android
+
     # Disable sysrq from keyboard
     write /proc/sys/kernel/sysrq 0
 
@@ -1138,6 +1141,9 @@ on zygote-start
     # A/B update verifier that marks a successful boot.
     exec_start update_verifier
     start statsd
+
+# Without this, iOS runs on Android's lower layer alone (init.kaos.rc)
+on zygote-start && property:kaos.start=android
     start zygote
     start zygote_secondary
 
